@@ -163,7 +163,7 @@ int main(int argc, char **argv) {
   app.setApplicationName("regent");
   app.setApplicationDisplayName("Regent");
   app.setDesktopFileName("regent");
-  app.setApplicationVersion("0.6.0");
+  app.setApplicationVersion("0.7.0");
 
   QCommandLineParser cli;
   cli.setApplicationDescription("Native system monitor and task manager.");

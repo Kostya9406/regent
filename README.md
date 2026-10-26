@@ -28,18 +28,18 @@ Dangerous actions are fenced: the compositor, the shell, polkit, portals, the se
 
 ## Install
 
-On Arch and Omarchy, the 0.6.0 package from the [release page](https://github.com/Kostya9406/regent/releases/tag/v0.6.0), checked against its SHA256 before it is installed:
+On Arch and Omarchy, the 0.7.0 package from the [release page](https://github.com/Kostya9406/regent/releases/tag/v0.7.0), checked against its SHA256 before it is installed:
 
 ```bash
-curl -LO https://github.com/Kostya9406/regent/releases/download/v0.6.0/regent-0.6.0-1-x86_64.pkg.tar.zst
-echo "089896f1ad0cf752df3d008acf67ca6ff4b58a7d0eb8eb033b344b4757df1547  regent-0.6.0-1-x86_64.pkg.tar.zst" | sha256sum -c && sudo pacman -U ./regent-0.6.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/Kostya9406/regent/releases/download/v0.7.0/regent-0.7.0-1-x86_64.pkg.tar.zst
+echo "9efed83bb7f6a638926044cfd2e209c3c1645cef62c6e11360a2aefa7e71efa9  regent-0.7.0-1-x86_64.pkg.tar.zst" | sha256sum -c && sudo pacman -U ./regent-0.7.0-1-x86_64.pkg.tar.zst
 ```
 
 Or build the same package from the PKGBUILD of a fixed commit (it pins the source archive's SHA256 too):
 
 ```bash
 git clone https://github.com/Kostya9406/regent && cd regent
-git checkout 08015990516e5ef4f1883866077f2ef80b071ee0 && cd packaging && makepkg -si
+git checkout 83f0a12e619e2d3450dbf4b082f041ae0c371769 && cd packaging && makepkg -si
 ```
 
 Or build it by hand. It needs `qt6-base`, `lua` (including `luac`), and a C++20 compiler (no CMake):

@@ -36,18 +36,18 @@
 
 ## Установка
 
-На Arch и Omarchy — пакетом 0.6.0 со [страницы релиза](https://github.com/Kostya9406/regent/releases/tag/v0.6.0), сверив его SHA256 перед установкой:
+На Arch и Omarchy — пакетом 0.7.0 со [страницы релиза](https://github.com/Kostya9406/regent/releases/tag/v0.7.0), сверив его SHA256 перед установкой:
 
 ```bash
-curl -LO https://github.com/Kostya9406/regent/releases/download/v0.6.0/regent-0.6.0-1-x86_64.pkg.tar.zst
-echo "089896f1ad0cf752df3d008acf67ca6ff4b58a7d0eb8eb033b344b4757df1547  regent-0.6.0-1-x86_64.pkg.tar.zst" | sha256sum -c && sudo pacman -U ./regent-0.6.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/Kostya9406/regent/releases/download/v0.7.0/regent-0.7.0-1-x86_64.pkg.tar.zst
+echo "9efed83bb7f6a638926044cfd2e209c3c1645cef62c6e11360a2aefa7e71efa9  regent-0.7.0-1-x86_64.pkg.tar.zst" | sha256sum -c && sudo pacman -U ./regent-0.7.0-1-x86_64.pkg.tar.zst
 ```
 
 Или собрать тот же пакет из PKGBUILD зафиксированного коммита (в нём закреплён и SHA256 архива исходников):
 
 ```bash
 git clone https://github.com/Kostya9406/regent && cd regent
-git checkout 08015990516e5ef4f1883866077f2ef80b071ee0 && cd packaging && makepkg -si
+git checkout 83f0a12e619e2d3450dbf4b082f041ae0c371769 && cd packaging && makepkg -si
 ```
 
 Или собрать вручную. Нужны `qt6-base`, `lua` (включая `luac`) и компилятор C++20 (cmake не требуется):

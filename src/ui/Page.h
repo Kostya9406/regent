@@ -30,6 +30,8 @@ public:
   virtual void FocusFilter() {}
   // Select a process by PID (Processes); returns false when the page has no processes.
   virtual bool SelectProcess(int) { return false; }
+  // Select a systemd service and show its journal (Services); false when the page has none.
+  virtual bool SelectService(bool, const QString &) { return false; }
   // Pages made of parts (Performance: live graphs and sensors) show one at a time.
   virtual QStringList PartIds() const { return {}; }
   virtual bool ShowPart(const QString &) { return false; }

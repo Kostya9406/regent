@@ -3,6 +3,7 @@
 
 #include "core/DiskScan.h"
 #include "core/Fs.h"
+#include "core/Settings.h"
 #include "ui/OmarchyPalette.h"
 #include "ui/PixelWidgets.h"
 #include "ui/Roles.h"
@@ -15,6 +16,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QKeyEvent>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -219,6 +221,7 @@ public:
     progress_->setTextVisible(false);
     progress_->hide();
     status_ = new QLabel(tr("Scans stay on one filesystem and count hard links once. Nothing is changed on disk."));
+    status_->setTextFormat(Qt::PlainText);  // carries folder names
     status_->setObjectName("Dim");
     status_->setWordWrap(true);
     volumes_ = new PixelVolumes;
@@ -233,6 +236,26 @@ public:
     menu_->addAction(tr("&Start Scan"), QKeySequence(Qt::CTRL | Qt::Key_R), this, [this] { StartScan(); });
     menu_->addAction(tr("&Pause / Resume Scan"), this, [this] { TogglePause(); });
     menu_->addAction(tr("Sto&p Scan"), this, [this] { scanner_.RequestStop(); });
+    menu_->addAction(tr("Edit directory exclusions…"), this, [this] {
+      const QStringList current = Settings::Get().value("diskScanExclusions").toStringList();
+      bool ok = false;
+      const QString text = QInputDialog::getMultiLineText(
+          this, tr("Directory exclusions"), tr("One absolute directory per line. Each excludes its descendants."),
+          current.join('\n'), &ok);
+      if (!ok) return;
+      QStringList paths, refused;
+      for (const QString &line : text.split('\n')) {
+        const QString path = line.trimmed();
+        if (path.isEmpty()) continue;
+        if (!QDir::isAbsolutePath(path) || QDir::cleanPath(path) == "/") refused << path;
+        else if (!paths.contains(QDir::cleanPath(path))) paths << QDir::cleanPath(path);
+      }
+      if (!refused.isEmpty()) {
+        safe::warning(this, tr("Directory exclusions"),
+                      tr("These are not absolute folders below /, so they were left out:\n%1").arg(refused.join('\n')));
+      }
+      Settings::Get().set("diskScanExclusions", paths);
+    });
     // Before the first scan only the map's prompt shows; three empty lists only took room.
     // Deferred: the lists are wrapped in their card panels after the page is built.
     QTimer::singleShot(0, this, [this] { ShowResults(false); });
@@ -314,10 +337,6 @@ private:
 
   void StartScan() {
     QString root = QDir::cleanPath(path_->text().trimmed());
-    if (!QFileInfo(root).isDir()) {
-      safe::warning(this, tr("Disk Space"), tr("%1 is not a folder.").arg(root));
-      return;
-    }
     // The tree widgets point into the old result; drop them before it goes.
     dirs_->clear();
     map_->SetDir(nullptr);
@@ -329,20 +348,16 @@ private:
     QPointer<DiskSpacePage> self(this);
     // Each scan has a generation; a late result of a replaced scan is dropped.
     const int gen = ++scanGen_;
-    scanner_.Start(
-        root,
+    scanner_.Start(root,
         [self, gen](const diskscan::Progress &p) {
-          QMetaObject::invokeMethod(qApp, [self, p, gen] {
-            if (self && self->scanGen_ == gen && self->scanner_.Running())
-              self->status_->setText(tr("Scanning %1 · %2 files · %3")
-                                         .arg(p.current).arg(p.files).arg(fs::humanBytes(p.bytes)));
-          }, Qt::QueuedConnection);
+          if (self && self->scanGen_ == gen && self->scanner_.Running())
+            self->status_->setText(QObject::tr("Scanning %1 · %2 files · %3")
+                                       .arg(p.current).arg(p.files).arg(fs::humanBytes(p.bytes)));
         },
         [self, gen](std::shared_ptr<diskscan::Result> r) {
-          QMetaObject::invokeMethod(qApp, [self, r, gen] {
-            if (self && self->scanGen_ == gen) self->Show(r);
-          }, Qt::QueuedConnection);
-        });
+          if (self && self->scanGen_ == gen) self->Show(r);
+        },
+        Settings::Get().value("diskScanExclusions").toStringList());
   }
 
   void Show(std::shared_ptr<diskscan::Result> r) {
@@ -350,10 +365,21 @@ private:
     progress_->hide();
     SetStartLabel(StartLabel::Start);
     stop_->setEnabled(false);
-    status_->setText(tr("%1%2 · %3 in %4 files, %5 folders · %6 unreadable · %7 s")
-                         .arg(r->root->name, r->stopped ? tr(" (stopped early)") : QString())
-                         .arg(fs::humanBytes(r->root->bytes)).arg(r->files).arg(r->dirs).arg(r->unreadable)
-                         .arg(r->seconds, 0, 'f', 1));
+    // Stopped by you, failed, could not read, left out on purpose: four different things.
+    QStringList parts{tr("%1 · %2 in %3 files, %4 folders · %5 s")
+                          .arg(r->root->name, fs::humanBytes(r->root->bytes))
+                          .arg(r->files).arg(r->dirs).arg(r->seconds, 0, 'f', 1)};
+    if (r->stopped) parts << tr("stopped: partial result");
+    if (!r->error.isEmpty()) parts << tr("error: %1").arg(r->error);
+    if (r->unreadable) parts << tr("%1 unreadable").arg(r->unreadable);
+    if (r->excluded) parts << tr("%1 excluded").arg(r->excluded);
+    status_->setText(parts.join(" · "));
+    QStringList tip;
+    if (!r->unreadablePaths.isEmpty())
+      tip << tr("Unreadable (%1 of %2 shown):").arg(r->unreadablePaths.size()).arg(r->unreadable) << r->unreadablePaths.toList();
+    if (!r->excludedPaths.isEmpty())
+      tip << tr("Excluded (%1 of %2 shown):").arg(r->excludedPaths.size()).arg(r->excluded) << r->excludedPaths.toList();
+    status_->setToolTip(safe::Tip(tip.join('\n')));  // file names are not ours: never markup
     dirs_->clear();
     auto *top = Item(nullptr, r->root.get());
     dirs_->addTopLevelItem(top);

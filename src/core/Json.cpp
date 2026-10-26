@@ -10,6 +10,15 @@ double R1(double v) { return std::round(v * 10) / 10; }
 }  // namespace
 
 QJsonObject ToJson(const Snapshot &s, int topProcesses) {
+  auto pressureJson = [](const PressureReading &r) {
+    const QString state = r.state == PressureReading::State::Ok ? "ok"
+                        : r.state == PressureReading::State::Stale ? "stale" : "unavailable";
+    return QJsonObject{{"value", r.lastSuccess.isValid() ? QJsonValue(R1(r.value)) : QJsonValue()},
+                       {"state", state},
+                       {"lastSuccess", r.lastSuccess.isValid()
+                                           ? QJsonValue(r.lastSuccess.toString(Qt::ISODateWithMs)) : QJsonValue()},
+                       {"error", r.error}};
+  };
   QJsonObject cpu{
       {"percent", R1(s.cpuUtil)},
       {"kernelPercent", R1(s.cpuKernel)},
@@ -17,6 +26,7 @@ QJsonObject ToJson(const Snapshot &s, int topProcesses) {
       {"tempC", s.cpuTemp < 0 ? QJsonValue() : QJsonValue(R1(s.cpuTemp))},
       {"model", s.cpuModel},
       {"logical", s.logical},
+      {"pressureReading", pressureJson(s.cpuPressureReading)},
   };
   QJsonArray cores;
   for (const CpuCore &c : s.cores) cores << R1(c.util);
@@ -29,6 +39,7 @@ QJsonObject ToJson(const Snapshot &s, int topProcesses) {
       {"swapUsedBytes", double(s.swapTotal - s.swapFree)},
       {"swapTotalBytes", double(s.swapTotal)},
       {"pressure", R1(s.memPressure)},
+      {"pressureReading", pressureJson(s.memPressureReading)},
   };
 
   double rx = 0, tx = 0;

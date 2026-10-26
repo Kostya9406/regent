@@ -14,6 +14,7 @@
 
 #include "core/Alerts.h"
 #include "core/Cli.h"
+#include "core/DiskScan.h"
 #include "core/Hyprland.h"
 #include "core/Json.h"
 #include "core/Notify.h"
@@ -139,6 +140,8 @@ int PrintJson(int argc, char **argv, bool stream, int intervalMs, bool notify) {
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && QByteArray(argv[1]) == "--disk-scan-worker")
+    return td::diskscan::WorkerMain(argc, argv);
   // Headless modes first: no GUI connection needed.
   if (argc > 1 && argv[1][0] != '-') {
     QCoreApplication app(argc, argv);

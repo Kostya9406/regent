@@ -1,4 +1,5 @@
 #include "core/Sampler.h"
+#include "core/Pressure.h"
 
 #include "core/Fs.h"
 #include "core/HwIds.h"
@@ -62,12 +63,6 @@ quint64 MemField(const std::string &mi, const char *key) {
   if (p == std::string::npos) return 0;
   p += std::strlen(key);
   return std::strtoull(mi.c_str() + p, nullptr, 10) * 1024;
-}
-
-double PsiAvg10(const QString &path) {
-  std::string t = fs::readRaw(path, 512);
-  size_t p = t.find("avg10=");
-  return p == std::string::npos ? 0 : std::strtod(t.c_str() + p + 6, nullptr);
 }
 
 }  // namespace
@@ -153,8 +148,12 @@ void Sampler::ReadStatic(Snapshot &s) {
   s.uptimeSec = std::strtod(up.c_str(), nullptr);
   std::string la = fs::readRaw("/proc/loadavg", 128);
   std::sscanf(la.c_str(), "%lf %lf %lf", &s.load[0], &s.load[1], &s.load[2]);
-  s.memPressure = PsiAvg10("/proc/pressure/memory");
-  s.cpuPressure = PsiAvg10("/proc/pressure/cpu");
+  pressure::Update("/proc/pressure/memory", s.time, &memPressureReading_);
+  pressure::Update("/proc/pressure/cpu", s.time, &cpuPressureReading_);
+  s.memPressureReading = memPressureReading_;
+  s.cpuPressureReading = cpuPressureReading_;
+  s.memPressure = memPressureReading_.value;
+  s.cpuPressure = cpuPressureReading_.value;
 }
 
 void Sampler::ReadCpu(Snapshot &s) {

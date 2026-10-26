@@ -78,9 +78,31 @@ QVector<Alert> Monitor::Feed(const Snapshot &s) {
     now << Alert{"memfull", Level::Critical, QObject::tr("Memory almost full"),
                  QObject::tr("%1 available of %2.").arg(fs::humanBytes(s.memAvailable), fs::humanBytes(s.memTotal)),
                  "processes", 0xF035B};  // memory
-  else if (Held("pressure", s.memPressure >= t_.memPressure * (was("pressure") ? 0.5 : 1), 10, dt))
-    now << Alert{"pressure", Level::Warn, QObject::tr("Memory pressure %1%").arg(s.memPressure, 0, 'f', 0),
-                 QObject::tr("Tasks are waiting for memory; the system may feel slow."), "processes", 0xF035B};
+  else if (s.memPressureReading.Fresh(s.time, s.intervalSec)) {
+    // Only a fresh reading counts. An alert already on stays on while the
+    // value is above half the threshold, without starting the 10 s over.
+    const bool on = was("pressure");
+    const bool high = s.memPressure >= t_.memPressure * (on ? 0.5 : 1);
+    if (on ? high : Held("pressure", high, 10, dt)) {
+      pressureTitle_ = QObject::tr("Memory pressure %1%").arg(s.memPressure, 0, 'f', 0);
+      now << Alert{"pressure", Level::Warn, pressureTitle_,
+                   QObject::tr("Tasks are waiting for memory; the system may feel slow."), "processes", 0xF035B};
+    } else if (!high) {
+      heldFor_["pressure"] = 0;
+    }
+  } else {
+    // No fresh reading is no evidence either way: the count starts over, and
+    // an alert already on stays, marked stale, until a real value decides.
+    heldFor_["pressure"] = 0;
+    if (was("pressure")) {
+      const QDateTime last = s.memPressureReading.lastSuccess;
+      now << Alert{"pressure", Level::Warn, QObject::tr("%1 (stale)").arg(pressureTitle_),
+                   last.isValid() ? QObject::tr("Pressure data is unavailable; the last reading was at %1.")
+                                        .arg(last.toString("HH:mm:ss"))
+                                  : QObject::tr("Pressure data is unavailable."),
+                   "processes", 0xF035B};
+    }
+  }
 
   for (const Snapshot::Volume &v : s.volumes) {
     if (!v.size) continue;

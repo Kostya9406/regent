@@ -380,7 +380,8 @@ private:
     const double tempLimit = Settings::Get().value("alertCpuTempC", 90).toDouble();
     hotCpu_ = s.cpuUtil >= 90 ? hotCpu_ + dt : 0;
     hotTemp_ = s.cpuTemp >= tempLimit ? hotTemp_ + dt : 0;
-    hotPressure_ = s.memPressure >= 20 ? hotPressure_ + dt : 0;
+    hotPressure_ = s.memPressureReading.Fresh(s.time, s.intervalSec) && s.memPressure >= 20
+                       ? hotPressure_ + dt : 0;
     const bool lowMemory = s.memTotal && s.memAvailable * 20 < s.memTotal;
     if (autoEnded_.isValid() && autoEnded_.elapsed() < 10 * 60 * 1000) return false;  // one per ten minutes
     if (dirty_ && !recorder_.Frames().empty()) return false;  // never clobber an unsaved manual recording
@@ -394,7 +395,8 @@ private:
   bool Calm(const Snapshot &s) {
     const double dt = qBound(0.0, s.intervalSec, 30.0);
     const double tempLimit = Settings::Get().value("alertCpuTempC", 90).toDouble();
-    const bool calm = s.cpuUtil < 60 && (s.cpuTemp < 0 || s.cpuTemp < tempLimit - 5) && s.memPressure < 5 &&
+    const bool calm = s.cpuUtil < 60 && (s.cpuTemp < 0 || s.cpuTemp < tempLimit - 5) &&
+                      s.memPressureReading.Fresh(s.time, s.intervalSec) && s.memPressure < 5 &&
                       (!s.memTotal || s.memAvailable * 10 > s.memTotal);
     calm_ = calm ? calm_ + dt : 0;
     return calm_ >= 60 || (autoClock_.isValid() && autoClock_.elapsed() > 10 * 60 * 1000);

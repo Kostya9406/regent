@@ -12,6 +12,17 @@
 
 namespace td {
 
+struct PressureReading {
+  enum class State { Ok, Unavailable, Stale } state = State::Unavailable;
+  double value = 0; // last good value; only authoritative when state is Ok
+  QDateTime lastSuccess;
+  QString error;
+  bool Fresh(const QDateTime &now, double intervalSec) const {
+    return state == State::Ok && lastSuccess.isValid() &&
+           lastSuccess.msecsTo(now) <= qMax<qint64>(5000, qint64(3000 * intervalSec));
+  }
+};
+
 struct ProcessKey {
   int pid = 0;
   quint64 start = 0;  // starttime from /proc/<pid>/stat, guards against PID reuse
@@ -138,6 +149,8 @@ struct Snapshot {
   quint64 swapTotal = 0, swapFree = 0;
   double memPressure = 0;  // PSI some avg10
   double cpuPressure = 0;
+  PressureReading memPressureReading;
+  PressureReading cpuPressureReading;
 
   QVector<DiskInfo> disks;
   QVector<NetInfo> nets;

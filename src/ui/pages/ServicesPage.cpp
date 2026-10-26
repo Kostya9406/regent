@@ -5,6 +5,8 @@
 #include <QCoreApplication>
 #include "core/Actions.h"
 #include "core/Services.h"
+#include "core/OperationController.h"
+#include "core/JournalController.h"
 
 #include <QComboBox>
 #include <QDateTime>
@@ -68,27 +70,46 @@ public:
     journal_ = new QPlainTextEdit;
     journal_->setObjectName("ServiceJournal");
     journal_->setReadOnly(true);
-    journal_->setMaximumBlockCount(400);
+    journal_->setMaximumBlockCount(services::JournalController::kMaxRecords);
     journal_->setLineWrapMode(QPlainTextEdit::NoWrap);
     journal_->setFont(theme::Mono(12));
     journal_->setPlaceholderText(tr("Select a service to see its journal"));
     journal_->setAccessibleName(tr("Service journal"));
+    // Refreshed when a job of the selected unit finishes, whichever page started it.
+    journalController_ = new services::JournalController(this, services::OperationController::Instance());
+    // A chatty unit changes the journal many times a second: draw it at most ten times.
+    renderTimer_ = new QTimer(this);
+    renderTimer_->setSingleShot(true);
+    renderTimer_->setInterval(100);
+    connect(renderTimer_, &QTimer::timeout, this, [this] { RenderJournal(); });
+    connect(journalController_, &services::JournalController::Changed, this, [this] {
+      if (!renderTimer_->isActive()) renderTimer_->start();
+    });
     journalTimer_ = new QTimer(this);
     journalTimer_->setSingleShot(true);
     journalTimer_->setInterval(250);  // scrolling through the list must not spawn a journalctl per row
     connect(journalTimer_, &QTimer::timeout, this, [this] { LoadJournal(); });
-    // The list is rebuilt every few seconds; reload only when another unit is selected.
     // The journal pane opens with the first selected service: empty, it only took room.
     journal_->hide();
     connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *cur) {
-      // A list rebuild passes through "nothing selected": keep the pane (and its focus) meanwhile.
-      if (cur) SyncJournal();
-      if (startStop_ && cur) startStop_->setText(cur->data(0, Qt::UserRole).toBool() ? tr("Sto&p") : tr("&Start"));
-      if (!journal_->isHidden() && cur && cur->text(1) != journalUnit_) journalTimer_->start();
+      // A list rebuild passes through "nothing selected" and back to the same
+      // unit: that keeps the pane, its focus and its reader as they are.
+      if (!cur) return;
+      if (startStop_) startStop_->setText(cur->data(0, Qt::UserRole).toBool() ? tr("Sto&p") : tr("&Start"));
+      if (listBus_ != journalController_->SelectedBus() || cur->text(1) != journalController_->Unit())
+        journalTimer_->start();
+      SyncJournal();
     });
     auto *l = new QVBoxLayout(this);
     l->setContentsMargins(0, 0, 0, 8);
     l->addWidget(tree_, 3);
+    journalStatus_ = new QLabel;
+    journalStatus_->setObjectName("Dim");
+    journalStatus_->setAccessibleName(tr("Journal status"));
+    journalStatus_->setTextFormat(Qt::PlainText);  // carries journalctl's own error text
+    journalStatus_->setWordWrap(true);
+    journalStatus_->hide();
+    l->addWidget(journalStatus_);
     l->addWidget(journal_, 2);
     l->addWidget(note_);
   }
@@ -122,7 +143,7 @@ public:
       if (it) Control(it->data(0, Qt::UserRole).toBool() ? "StopUnit" : "StartUnit");
     });
     h->addWidget(startStop_);
-    auto *log = new QToolButton;
+    auto *log = journalToggle_ = new QToolButton;
     log->setText(tr("&Journal"));
     log->setCheckable(true);
     log->setChecked(true);
@@ -130,10 +151,50 @@ public:
     log->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_J));
     connect(log, &QToolButton::toggled, this, [this](bool on) {
       journalWanted_ = on;
+      if (on) LoadJournal();  // the selection may have moved while the pane was off
       SyncJournal();
-      if (!journal_->isHidden()) LoadJournal();
     });
     h->addWidget(log);
+    follow_ = new QToolButton;
+    follow_->setText(tr("Follow"));
+    follow_->setCheckable(true);
+    follow_->setChecked(true);
+    follow_->setToolTip(tr("Keep reading new records as they are written"));
+    connect(follow_, &QToolButton::toggled, journalController_, &services::JournalController::SetFollow);
+    h->addWidget(follow_);
+    pause_ = new QToolButton;
+    pause_->setText(tr("Pause"));
+    pause_->setCheckable(true);
+    pause_->setToolTip(tr("Stop reading; resuming loads the current tail"));
+    connect(pause_, &QToolButton::toggled, journalController_, &services::JournalController::SetPaused);
+    h->addWidget(pause_);
+    journalSearch_ = new QLineEdit;
+    journalSearch_->setPlaceholderText(tr("Search journal"));
+    journalSearch_->setClearButtonEnabled(true);
+    connect(journalSearch_, &QLineEdit::textChanged, this, [this] { RenderJournal(); });
+    h->addWidget(journalSearch_);
+    severity_ = new QComboBox;
+    severity_->addItems({tr("All levels"), tr("Warning+"), tr("Error+"), tr("Critical+")});
+    connect(severity_, &QComboBox::currentIndexChanged, this, [this] { RenderJournal(); });
+    h->addWidget(severity_);
+    auto *refreshJournal = new QToolButton;
+    refreshJournal->setText(tr("Refresh journal"));
+    connect(refreshJournal, &QToolButton::clicked, journalController_, &services::JournalController::Refresh);
+    h->addWidget(refreshJournal);
+  }
+
+  bool SelectService(bool user, const QString &unit) override {
+    wanted_ = unit;
+    wantedBus_ = user ? services::Bus::User : services::Bus::System;
+    if (journalToggle_ && !journalToggle_->isChecked()) journalToggle_->setChecked(true);
+    journalWanted_ = true;
+    // The journal follows at once, even before the list of that bus arrives.
+    journalTimer_->stop();
+    journalController_->Select(wantedBus_, unit);
+    if (bus_ && bus_->currentIndex() != (user ? 1 : 0)) bus_->setCurrentIndex(user ? 1 : 0);  // reloads
+    else if (loaded_ && listBus_ == wantedBus_) Show();
+    SyncJournal();
+    return true;
   }
 
   void Update(const SnapshotPtr &s) override {
@@ -143,8 +204,34 @@ public:
     Reload();
   }
 
+protected:
+  void hideEvent(QHideEvent *event) override {
+    journalController_->SetVisible(false);
+    Page::hideEvent(event);
+  }
+  void showEvent(QShowEvent *event) override {
+    Page::showEvent(event);
+    SyncJournal();
+  }
+
 private:
-  void SyncJournal() { journal_->setVisible(journalWanted_ && tree_->currentItem()); }
+  // Only shows or hides the pane; the reader runs while it is visible.
+  void SyncJournal() {
+    // A bus switch can land on a list with no row for the unit the journal
+    // is still following; drop the selection rather than keep showing the
+    // other bus's unit under this bus's list. Not while the list on screen
+    // is still the old bus's (a reload is in flight) or a select-after-reload
+    // is pending: that selection was just made on purpose.
+    if (loaded_ && listBus_ == Bus() && wanted_.isEmpty() &&
+        listBus_ != journalController_->SelectedBus() && !tree_->currentItem() &&
+        !journalController_->Unit().isEmpty())
+      journalController_->Select(listBus_, {});
+    const bool visible = journalWanted_ && isVisible() &&
+                         (tree_->currentItem() || !journalController_->Unit().isEmpty());
+    journal_->setVisible(visible);
+    journalStatus_->setVisible(visible);
+    journalController_->SetVisible(visible);
+  }
 
   services::Bus Bus() const {
     return bus_ && bus_->currentIndex() == 1 ? services::Bus::User : services::Bus::System;
@@ -188,6 +275,14 @@ private:
     // Controls act on the bus the list came from, and only when that is the bus on screen.
     if (startStop_) startStop_->setEnabled(listBus_ == Bus());
     QString cur = tree_->currentItem() ? tree_->currentItem()->text(1) : QString();
+    if (!wanted_.isEmpty() && listBus_ == wantedBus_) {  // Show journal, from a failed operation
+      cur = wanted_;
+      wanted_.clear();
+      if (filter_ && !filter_->text().isEmpty()) {
+        const QSignalBlocker block(filter_);
+        filter_->clear();
+      }
+    }
     QString f = filter_ ? filter_->text().trimmed() : QString();
     const int scroll = tree_->verticalScrollBar()->value();  // a refresh must not move the list
     tree_->setUpdatesEnabled(false);
@@ -212,59 +307,41 @@ private:
     note_->setText(error_.isEmpty() ? tr("%1 %2 services · %3 running · read over D-Bus from systemd")
                                           .arg(list_.size()).arg(busName).arg(running)
                                     : tr("systemd did not answer: %1").arg(error_));
+    SyncJournal();  // a bus switch may leave no row for the unit the journal was following
   }
 
+  // Select() does nothing for the unit already shown, so a list refresh never restarts the reader.
   void LoadJournal() {
     QTreeWidgetItem *it = tree_->currentItem();
     if (!it) return;
-    const QString unit = it->text(1);
-    journalUnit_ = unit;
-    if (journalProc_) {
-      journalProc_->disconnect(this);
-      journalProc_->kill();
-      journalProc_->deleteLater();
-    }
-    QStringList args;
-    if (listBus_ == services::Bus::User) args << "--user";
-    args << "--unit" << unit << "--lines" << "80" << "--no-pager" << "--quiet" << "--output" << "json"
-         << "--output-fields" << "MESSAGE,PRIORITY";
-    auto *proc = journalProc_ = new QProcess(this);
-    connect(proc, &QProcess::finished, this, [this, proc, unit] {
-      proc->deleteLater();
-      if (journalProc_ == proc) journalProc_ = nullptr;
-      if (unit != journalUnit_) return;
-      ShowJournal(unit, proc->readAllStandardOutput(), QString::fromUtf8(proc->readAllStandardError()).trimmed());
-    });
-    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError e) {
-      if (e != QProcess::FailedToStart) return;
-      proc->deleteLater();
-      if (journalProc_ == proc) journalProc_ = nullptr;
-      journal_->setPlainText(tr("journalctl is not available."));
-    });
-    proc->start("journalctl", args);
+    journalController_->Select(listBus_, it->text(1));
+    SyncJournal();
   }
 
-  void ShowJournal(const QString &unit, const QByteArray &out, const QString &err) {
+  void RenderJournal() {
+    if (!journal_) return;
+    QScrollBar *bar = journal_->verticalScrollBar();
+    const bool bottom = bar->value() >= bar->maximum() - 2;
+    const int oldScroll = bar->value();
     journal_->clear();
-    int lines = 0;
-    for (const QByteArray &line : out.split('\n')) {
-      const QJsonObject o = QJsonDocument::fromJson(line).object();
-      if (o.isEmpty()) continue;
-      ++lines;
-      // MESSAGE may arrive as an array of bytes when it is not valid UTF-8.
-      QString msg = o.value("MESSAGE").isString() ? o.value("MESSAGE").toString() : tr("<binary message>");
-      const qint64 usec = o.value("__REALTIME_TIMESTAMP").toString().toLongLong();
-      const QString when = QDateTime::fromMSecsSinceEpoch(usec / 1000).toString("MM-dd HH:mm:ss");
-      const int prio = o.value("PRIORITY").toString("6").toInt();
-      const QColor color = prio <= 3 ? theme::Bad() : prio == 4 ? theme::Warn() : theme::Text();
+    const QString search = journalSearch_ ? journalSearch_->text() : QString();
+    const int maxPriority = !severity_ || severity_->currentIndex() == 0 ? 7
+                                : severity_->currentIndex() == 1 ? 4
+                                : severity_->currentIndex() == 2 ? 3 : 2;
+    for (const auto &record : journalController_->Records()) {
+      if (!record.diagnostic && (record.priority > maxPriority ||
+          !record.message.contains(search, Qt::CaseInsensitive))) continue;
+      const QString when = record.timestampUsec
+                               ? QDateTime::fromMSecsSinceEpoch(record.timestampUsec / 1000).toString("MM-dd HH:mm:ss")
+                               : QStringLiteral("—");
+      const QColor color = record.diagnostic || record.priority <= 3 ? theme::Bad()
+                            : record.priority == 4 ? theme::Warn() : theme::Text();
       journal_->appendHtml(QString("<span style='color:%1'>%2</span> <span style='color:%3'>%4</span>")
-                               .arg(theme::Dim().name(), when, color.name(), msg.toHtmlEscaped()));
+                               .arg(theme::Dim().name(), when, color.name(), record.message.toHtmlEscaped()));
     }
-    if (lines == 0)
-      journal_->setPlainText(!err.isEmpty() ? err
-                                            : tr("No journal entries for %1 that you can read. System logs of other "
-                                                 "units need membership in the wheel, adm or systemd-journal group.")
-                                                  .arg(unit));
+    journalStatus_->setText(journalController_->Status());
+    if (bottom) bar->setValue(bar->maximum());
+    else bar->setValue(oldScroll);
   }
 
   void Control(const QString &action) {
@@ -283,23 +360,37 @@ private:
         safe::question(this, verb, tr("%1 the %2 service %3?").arg(verb, busName, unit)) != QMessageBox::Yes)
       return;
     emit Status(tr("%1 %2…").arg(verb, unit));
-    auto *w = new QDBusPendingCallWatcher(services::Control(bus, unit, action), this);
-    connect(w, &QDBusPendingCallWatcher::finished, this, [this, w, unit, verb] {
-      w->deleteLater();
-      QDBusPendingReply<QDBusObjectPath> r = *w;
-      if (!r.isError()) emit Status(tr("%1 %2 succeeded").arg(verb, unit));
-      else safe::warning(this, verb, tr("%1 %2 failed: %3").arg(verb, unit, r.error().message()));
-      loaded_ = false;
-      Reload();
+    QPointer<ServicesPage> self(this);
+    // The window reports a failure and offers the journal; the journal
+    // controller refreshes itself from the same notification.
+    services::OperationController::Instance()->Start(bus, unit, action, [self, unit, verb](const services::OperationEvent &event) {
+      if (!self) return;
+      if (event.stage == services::OperationEvent::Stage::Sending)
+        emit self->Status(self->tr("%1 %2: sending request…").arg(verb, unit));
+      else if (event.stage == services::OperationEvent::Stage::Running)
+        emit self->Status(self->tr("%1 %2: systemd job running…").arg(verb, unit));
+      else {
+        emit self->Status(event.success ? self->tr("%1 %2 completed").arg(verb, unit)
+                                        : self->tr("%1 %2 failed: %3").arg(verb, unit, event.result));
+        self->Reload();  // the new state, now
+      }
     });
   }
 
   QTreeWidget *tree_;
   QLabel *note_;
   QPlainTextEdit *journal_;
+  QLabel *journalStatus_;
   QTimer *journalTimer_;
-  QProcess *journalProc_ = nullptr;
-  QString journalUnit_;
+  QTimer *renderTimer_;
+  QToolButton *journalToggle_ = nullptr;
+  QString wanted_;  // SelectService: select this unit once its bus's list is shown
+  services::Bus wantedBus_ = services::Bus::System;
+  services::JournalController *journalController_;
+  QToolButton *follow_ = nullptr;
+  QToolButton *pause_ = nullptr;
+  QLineEdit *journalSearch_ = nullptr;
+  QComboBox *severity_ = nullptr;
   QLineEdit *filter_ = nullptr;
   QComboBox *bus_ = nullptr;
   QVector<services::Service> list_;

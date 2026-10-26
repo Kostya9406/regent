@@ -4,6 +4,7 @@
 #include "core/Actions.h"
 #include "core/Hyprland.h"
 #include "core/Services.h"
+#include "core/OperationController.h"
 #include "ui/Async.h"
 #include "ui/CommandPalette.h"
 #include "ui/KeyNav.h"
@@ -324,6 +325,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   // Offscreen runs (tests, page captures) must never reach the real desktop.
   if (QGuiApplication::platformName() != "offscreen") speaker_ = std::make_unique<notify::Speaker>();
   palette_ = new CommandPalette(this);
+  // Every page's systemd operations end here once: a failure names the real
+  // job result and offers the unit's journal, on the bus it ran on.
+  connect(services::OperationController::Instance(), &services::OperationController::Finished, this,
+          [this](const services::OperationEvent &event) {
+            if (!event.success) OperationFailed(event);
+          });
   qApp->installEventFilter(new KeyNav(
       this, [this] { if (auto *p = qobject_cast<Page *>(stack_->currentWidget())) p->FocusFilter(); },
       [this] {
@@ -733,6 +740,31 @@ void MainWindow::Step(int delta) {
     i = (i + delta + int(pages_.size())) % int(pages_.size());
     if (pages_[i] != flightPage_) { Activate(i); return; }
   }
+}
+
+void MainWindow::OperationFailed(const services::OperationEvent &event) {
+  const QString verb = event.action == "StartUnit" ? tr("Start") : event.action == "StopUnit" ? tr("Stop") : tr("Restart");
+  const QString busName = event.bus == services::Bus::System ? tr("system") : tr("user");
+  transient_->setText(tr("%1 %2 failed: %3").arg(verb, event.unit, event.result));
+  auto *box = new QMessageBox(QMessageBox::Warning, verb,
+                              tr("%1 the %2 unit %3: %4").arg(verb, busName, event.unit, event.error),
+                              QMessageBox::Close, this);
+  box->setTextFormat(Qt::PlainText);  // unit names and systemd's messages are not ours
+  box->setAttribute(Qt::WA_DeleteOnClose);
+  // Refused or never sent: the unit's journal has nothing about it.
+  if (event.id && event.result != "refused") {
+    QPushButton *journal = box->addButton(tr("Show &journal"), QMessageBox::ActionRole);
+    const bool user = event.bus == services::Bus::User;
+    const QString unit = event.unit;
+    connect(journal, &QPushButton::clicked, this, [this, user, unit] {
+      for (Page *p : pages_)
+        if (p->SelectService(user, unit)) {
+          ShowPage(p->Id());
+          break;
+        }
+    });
+  }
+  box->open();  // not exec: no nested event loop inside the controller's signal
 }
 
 void MainWindow::ShowPage(const QString &id) {
@@ -1330,11 +1362,15 @@ void MainWindow::OpenPalette() {
               if (action != "StartUnit" &&
                   safe::question(w, verb, tr("%1 %2?").arg(verb, unit)) != QMessageBox::Yes)
                 return;
-              auto *watch = new QDBusPendingCallWatcher(services::Control(bus, unit, action), w);
-              QObject::connect(watch, &QDBusPendingCallWatcher::finished, w, [w, watch, verb, unit] {
-                watch->deleteLater();
-                w->transient_->setText(watch->isError() ? tr("%1 %2 failed: %3").arg(verb, unit, watch->error().message())
-                                                        : tr("%1 %2 succeeded").arg(verb, unit));
+              QPointer<MainWindow> self(w);
+              services::OperationController::Instance()->Start(bus, unit, action, [self, verb, unit](const services::OperationEvent &event) {
+                if (!self) return;
+                if (event.stage == services::OperationEvent::Stage::Sending)
+                  self->transient_->setText(tr("%1 %2: sending…").arg(verb, unit));
+                else if (event.stage == services::OperationEvent::Stage::Running)
+                  self->transient_->setText(tr("%1 %2: running…").arg(verb, unit));
+                else if (event.success) self->transient_->setText(tr("%1 %2 completed").arg(verb, unit));
+                // Failures are reported once, by OperationFailed.
               });
             };
             const QString state = kind + " · " + svc.active;

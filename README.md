@@ -42,7 +42,7 @@ git clone https://github.com/Kostya9406/regent && cd regent
 git checkout 08015990516e5ef4f1883866077f2ef80b071ee0 && cd packaging && makepkg -si
 ```
 
-Or build it by hand. It needs `qt6-base` and a C++20 compiler (no CMake):
+Or build it by hand. It needs `qt6-base`, `lua` (including `luac`), and a C++20 compiler (no CMake):
 
 ```bash
 mkdir -p build && cd build
@@ -84,13 +84,20 @@ A second launch hands over to the running window, so `regent` on a key summons i
 | Processes | `/proc/<pid>/*`, grouped by app (Hyprland windows, then background), by user or as the parent tree; GPU, wakeups, workspace and window |
 | System | **Overview**: DMI, os-release, CPU, memory, graphics, storage, power, network, data sources. **Devices**: PCI/USB devices and their drivers, kernel modules |
 | Startup apps | what Hyprland starts (your `~/.config/hypr/autostart.lua`, which Regent can switch line by line, and Omarchy's own) and XDG autostart |
-| Services | systemd over D-Bus, system and user bus, Start / Stop / Restart through polkit, journal |
+| Services | systemd over D-Bus, system and user bus, Start / Stop / Restart through polkit with the job's real result, live journal |
 | Units | cgroup v2 tree: resources per slice / service / scope, Stop / Restart / Freeze / Thaw |
 | Connections | TCP/UDP/Unix sockets from `/proc/net/*` and their owners, reachability class, traffic panel |
 | Installed Apps | the local pacman database and packages' `.desktop` files |
-| Disk Space | pixel map of used space, background scanner, treemap, file types and largest files |
+| Disk Space | pixel map of used space, scanner in a separate process, treemap, file types and largest files, folder exclusions |
 | Benchmarks | CPU (one core and all cores), throttle test, memory, disk (cached or direct I/O), OpenGL, download from a URL; conditions of each run, history, CSV |
 | Flight Recorder (bottom dock) | snapshot history, marked moments, comparison, HTML report, auto-recording |
+
+Some of what these pages do, in more detail:
+
+- **Startup apps** changes only lines of `autostart.lua` that hold one complete call (`o.launch_on_start("…")`, `hl.exec_cmd("…")`, `hl.exec_cmd(o.launch("…"))`) with nothing else but a short comment; anything else is shown read-only with the reason. Regent never runs the file. Before writing it checks that the file is unchanged since it was listed, has `luac -p` check the result (at most 3 s; without `luac` nothing is changed) and saves the previous file as one undo step under `~/.local/state/regent/`. **Undo last change** puts it back only if nobody changed the file since.
+- **Services** (and Units and the command palette) wait for the systemd job's result: done, failed, dependency, timeout, canceled, skipped, refused (polkit) or unknown when systemd did not answer in time. A failure offers the unit's journal. The journal follows new records by default; Pause stops reading, and Resume loads the latest records and marks where some may be missing. Search and a minimum level filter what is shown.
+- **Disk Space** scans in a separate process, so a slow or stuck disk never freezes the window. Stop keeps what was found so far; a scan stuck in kernel I/O is left behind and reported, as it can only end when the I/O does. Folders to skip are set in the page menu (Edit directory exclusions).
+- **PSI** (pressure) shows unavailable, or stale with the time of the last reading, rather than a zero that was never measured; alerts and auto-recording act only on fresh readings.
 
 Every list has two views, switched with `v` and remembered per page. **Rows**, the default for long lists (Processes, Services, Connections, sensors, packages, devices), show one line per entry with as many columns as fit; click a column header to sort by it. **Cards** show every column in full (long values wrap to six lines, the rest in a tooltip), fields in the same place on every card. Pages with parts switch them with Alt and the underlined letter (Performance: Alt+L, Alt+S; System: Alt+O, Alt+D). Hierarchy is shown by indentation and sections (`▸/▾`, Right/Left or `l/h`), `s` or Ctrl+G sorts, Ctrl+click and Shift+click select several. Page keys (`x`, Delete, Enter, Menu) and the context menu act on the selection in either view.
 
@@ -131,7 +138,7 @@ regent --stream 2000 [--notify] [--fields …]   a JSON line every 2000 ms (250 
 QT_QPA_PLATFORM=offscreen regent --capture-pages DIR   PNG of every page
 ```
 
-A second launch passes its command to the first through `$XDG_RUNTIME_DIR/regent-instance-v1` and exits. The JSON schema is in `src/core/Json.h` (`"schema": 1`); keys are only ever added. `--stream` adds `alerts` and `alertLevel`. `--fields` aliases: `mem`, `temp`, `net`, `gpu`, `top`, `procs`, and dotted paths.
+A second launch passes its command to the first through `$XDG_RUNTIME_DIR/regent-instance-v1` and exits. The JSON schema is in `src/core/Json.h` (`"schema": 1`); keys are only ever added. `--stream` adds `alerts` and `alertLevel`. `memory.pressure` stays a number, the last successful reading (0 before the first), for existing consumers; `memory.pressureReading` and `cpu.pressureReading` hold `value`, `state` (`ok`, `unavailable`, `stale`), `lastSuccess` and `error`, with `value` and `lastSuccess` null until a reading succeeds. `--fields` aliases: `mem`, `temp`, `net`, `gpu`, `top`, `procs`, and dotted paths.
 
 ## Alerts
 

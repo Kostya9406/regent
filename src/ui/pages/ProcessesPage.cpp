@@ -5,6 +5,7 @@
 #include "core/Cgroups.h"
 #include "core/Hyprland.h"
 #include "core/Services.h"
+#include "core/OperationController.h"
 #include "core/Fs.h"
 #include "core/Settings.h"
 #include "ui/Roles.h"
@@ -738,6 +739,10 @@ private:
 
   void FreezeUnit(const QString &unit, bool user, bool freeze) {
     const QString verb = freeze ? tr("Freeze") : tr("Thaw");
+    if (services::OperationController::Instance()->Active(user ? services::Bus::User : services::Bus::System, unit)) {
+      safe::information(this, verb, tr("An operation on %1 is still running. Try again when it has finished.").arg(unit));
+      return;
+    }
     if (freeze && safe::question(this, verb,
                                         tr("Freeze every process of %1? It keeps its memory but stops running "
                                            "until you thaw it.").arg(unit)) != QMessageBox::Yes)

@@ -78,6 +78,8 @@ private:
   };
   QHash<int, WindowRef> windows_;  // by pid: the first window each process owns
   bool detail_ = true;
+  PressureReading memPressureReading_;
+  PressureReading cpuPressureReading_;
   int drmScanCountdown_ = 0;
   quint64 processPass_ = 0;  // ReadProcesses calls: staggers the costly per-process reads
   int volumeCountdown_ = 0;

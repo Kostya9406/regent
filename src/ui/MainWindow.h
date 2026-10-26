@@ -2,6 +2,7 @@
 
 #include "core/Alerts.h"
 #include "core/Notify.h"
+#include "core/OperationController.h"
 #include "core/SamplingEngine.h"
 #include "ui/Page.h"
 
@@ -65,6 +66,7 @@ private:
   void StopFlightCapture();
   void NotifyCaptureSaved(const QString &path);
   void OpenPalette();
+  void OperationFailed(const services::OperationEvent &event);
   void CheckAlerts(const Snapshot &s);
   QString HealthText() const;
 

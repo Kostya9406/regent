@@ -53,6 +53,13 @@ public:
     l->setContentsMargins(0, 0, 0, 8);
     l->addWidget(tree_, 1);
     l->addWidget(info_);
+    // luac runs as a child of the editor, which goes with the page: nothing outlives it.
+    editor_ = new startup::LuaEditor(this);
+    connect(editor_, &startup::LuaEditor::Finished, this, [this](bool ok, const QString &error) {
+      if (!ok) safe::warning(this, pendingVerb_, error);
+      else emit Status(pendingDone_);
+      Reload();
+    });
   }
 
   QString Id() const override { return "startup-apps"; }
@@ -73,6 +80,20 @@ public:
     run->setProperty("compactText", tr("Run…"));
     connect(run, &QPushButton::clicked, this, [this] { RunTaskDialog(this); });
     h->addWidget(run);
+    auto *undo = undo_ = new QPushButton(tr("Undo last change"));
+    undo->setToolTip(tr("Put back autostart.lua as it was before Regent's last change"));
+    undo->setEnabled(startup::HasLuaUndo());
+    connect(undo, &QPushButton::clicked, this, [this] {
+      if (editor_->Busy()) return;
+      if (safe::question(this, tr("Undo startup change"),
+                         tr("Put ~/.config/hypr/autostart.lua back as it was before Regent's last change?")) !=
+          QMessageBox::Yes)
+        return;
+      pendingVerb_ = tr("Undo startup change");
+      pendingDone_ = tr("Startup change undone");
+      editor_->Undo();
+    });
+    h->addWidget(undo);
   }
 
   void Update(const SnapshotPtr &) override {
@@ -82,6 +103,7 @@ public:
 private:
   void Reload() {
     loaded_ = true;
+    if (undo_) undo_->setEnabled(startup::HasLuaUndo());
     entries_ = startup::List();
     tree_->clear();
     QString f = filter_ ? filter_->text().trimmed() : QString();
@@ -103,9 +125,10 @@ private:
                                  : (e.user ? tr("User") : tr("System"));
       auto *it = new QTreeWidgetItem(group, {e.enabled ? tr("✔ Enabled") : tr("Disabled"), e.name, e.exec, where});
       it->setData(0, Qt::UserRole, i);
-      it->setToolTip(1, safe::Tip(e.comment));
+      it->setToolTip(1, safe::Tip(e.reason.isEmpty() ? e.comment : e.comment + "\n" + e.reason));
       it->setToolTip(3, safe::Tip(e.path));
-      it->setForeground(0, e.enabled ? theme::Good() : theme::Dim());
+      it->setForeground(0, !e.editable && hypr ? theme::Dim() : e.enabled ? theme::Good() : theme::Dim());
+      if (hypr && !e.editable) it->setText(0, tr("Read-only"));
     }
     // A section is a title only, so the card view shows it as a heading.
     if (groups[0]) groups[0]->setText(1, tr("Hyprland (%1)").arg(counts[0]));
@@ -113,6 +136,7 @@ private:
   }
 
   void Toggle() {
+    if (editor_->Busy()) return;
     QTreeWidgetItem *it = tree_->currentItem();
     if (!it || !it->data(0, Qt::UserRole).isValid()) return;  // a section heading
     const startup::Entry e = entries_[it->data(0, Qt::UserRole).toInt()];
@@ -123,15 +147,25 @@ private:
                                    "~/.config/hypr/autostart.lua.").arg(e.name, e.path));
       return;
     }
+    if (hypr && !e.editable) {
+      safe::warning(this, verb, e.reason);
+      return;
+    }
     const QString what = hypr ? tr("This %1 line %2 of ~/.config/hypr/autostart.lua.")
                                     .arg(e.enabled ? tr("comments out") : tr("restores")).arg(e.line + 1)
                               : tr("This writes %1.").arg("~/.config/autostart/" + e.id);
     if (safe::question(this, verb, tr("%1 “%2” at login?\n%3").arg(verb, e.name, what)) != QMessageBox::Yes)
       return;
-    QString err;
-    if (!startup::SetEnabled(e, !e.enabled, &err)) safe::warning(this, verb, err);
-    else emit Status(tr("%1 will %2 at the next login").arg(e.name, e.enabled ? tr("not start") : tr("start")));
-    Reload();
+    if (hypr) {
+      pendingVerb_ = verb;
+      pendingDone_ = tr("%1 will %2 at the next login").arg(e.name, e.enabled ? tr("not start") : tr("start"));
+      editor_->SetEnabled(e, !e.enabled);  // Finished reports and reloads
+    } else {
+      QString err;
+      if (!startup::SetEnabled(e, !e.enabled, &err)) safe::warning(this, verb, err);
+      else emit Status(tr("%1 will %2 at the next login").arg(e.name, e.enabled ? tr("not start") : tr("start")));
+      Reload();
+    }
   }
 
   QTreeWidget *tree_;
@@ -139,6 +173,9 @@ private:
   QLineEdit *filter_ = nullptr;
   QVector<startup::Entry> entries_;
   bool loaded_ = false;
+  startup::LuaEditor *editor_;
+  QPushButton *undo_ = nullptr;
+  QString pendingVerb_, pendingDone_;  // for the editor's answer
 };
 
 }  // namespace

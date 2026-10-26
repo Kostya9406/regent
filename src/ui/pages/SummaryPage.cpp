@@ -10,6 +10,9 @@
 #include "ui/Safe.h"
 #include "core/Fs.h"
 #include "core/Settings.h"
+#include "core/Pressure.h"
+#include <QDateTime>
+#include <QTimer>
 #include "ui/PixelSystemBoard.h"
 #include "ui/Roles.h"
 #include "ui/Theme.h"
@@ -71,11 +74,25 @@ class SummaryPage : public Page {
     auto* l = new QVBoxLayout(this);
     l->setContentsMargins(0, 0, 0, 0);
     l->addWidget(scroll);
+    WatchFreshness();
+  }
+  // Snapshots stop when sampling is paused or stalls: re-render the last
+  // one (no new graph points) so PSI can say paused or stale on its own.
+  void WatchFreshness() {
+    auto *timer = new QTimer(this);
+    timer->start(1000);
+    connect(timer, &QTimer::timeout, this, [this] {
+      if (isVisible() && last_ && last_->time.msecsTo(QDateTime::currentDateTime()) > 1500) Update(last_);
+    });
+    connect(&Settings::Get(), &Settings::Changed, this, [this](const QString &key) {
+      if (key == "updateSpeed" && last_) Update(last_);
+    });
   }
   QString Id() const override { return "summary"; }
   QString Title() const override { return tr("Summary"); }
   bool WantsBackgroundUpdates() const override { return true; }
   void Update(const SnapshotPtr& s) override {
+    last_ = s;
     board_->SetSnapshot(s);
     const bool fresh = s->generation != generation_;
     generation_ = s->generation;
@@ -94,19 +111,21 @@ class SummaryPage : public Page {
                     "CPU / KERNEL", "");
     memory_->SetLabels(QString::number(mem, 'f', 1) + "%", fs::humanBytes(s->memTotal), "USED / TOTAL", "");
     // Two fixed lines each, so the cards stay the same height and nothing is cut.
-    cpuFoot_->setText(tr("%1 cores · %2 GHz · PSI %6%\nload %3 / %4 / %5")
+    cpuFoot_->setText(tr("%1 cores · %2 GHz · PSI %6\nload %3 / %4 / %5")
                           .arg(s->logical)
                           .arg(s->cpuMhz / 1000, 0, 'f', 2)
                           .arg(s->load[0], 0, 'f', 2)
                           .arg(s->load[1], 0, 'f', 2)
                           .arg(s->load[2], 0, 'f', 2)
-                          .arg(s->cpuPressure, 0, 'f', 1));
-    memoryFoot_->setText(tr("used %1 / %2 · available %3\ncache %4 · swap %5 / %6 · PSI %7%")
+                          .arg(pressure::Display(s->cpuPressureReading, QDateTime::currentDateTime(),
+                                                 s->intervalSec, Settings::Get().updateSpeed() == "paused")));
+    memoryFoot_->setText(tr("used %1 / %2 · available %3\ncache %4 · swap %5 / %6 · PSI %7")
                              .arg(fs::humanBytes(s->memUsed()), fs::humanBytes(s->memTotal),
                                   fs::humanBytes(s->memAvailable), fs::humanBytes(s->memCached),
                                   fs::humanBytes(s->swapTotal > s->swapFree ? s->swapTotal - s->swapFree : 0),
                                   fs::humanBytes(s->swapTotal))
-                             .arg(s->memPressure, 0, 'f', 1));
+                             .arg(pressure::Display(s->memPressureReading, QDateTime::currentDateTime(),
+                                                    s->intervalSec, Settings::Get().updateSpeed() == "paused")));
     if (!isVisible()) return;
     QVector<const ProcessInfo*> processes;
     for (const auto& p : s->processes) processes << &p;
@@ -148,6 +167,7 @@ class SummaryPage : public Page {
 
  private:
   quint64 generation_ = 0;
+  SnapshotPtr last_;
   bool narrow_ = false;
   QGridLayout* grid_;
   PixelSystemBoard* board_;

@@ -2,6 +2,9 @@
 
 #include "core/Fs.h"
 #include "core/Settings.h"
+#include "core/Pressure.h"
+#include <QDateTime>
+#include <QTimer>
 #include "ui/OmarchyPalette.h"
 #include "ui/Theme.h"
 #include "ui/Widgets.h"
@@ -104,14 +107,28 @@ public:
       int r = list_->currentRow();
       if (r >= 0) QApplication::clipboard()->setText(devices_[r].stats->text().remove(QRegularExpression("<[^>]*>")));
     });
+    WatchFreshness();
   }
 
+  // Snapshots stop when sampling is paused or stalls: re-render the last
+  // one (no new graph points) so PSI can say paused or stale on its own.
+  void WatchFreshness() {
+    auto *timer = new QTimer(this);
+    timer->start(1000);
+    connect(timer, &QTimer::timeout, this, [this] {
+      if (isVisible() && last_ && last_->time.msecsTo(QDateTime::currentDateTime()) > 1500) Update(last_);
+    });
+    connect(&Settings::Get(), &Settings::Changed, this, [this](const QString &key) {
+      if (key == "updateSpeed" && last_) Update(last_);
+    });
+  }
   QString Id() const override { return "performance"; }
   QString Title() const override { return tr("Performance"); }
   QMenu *PageMenu() override { return menu_; }
   bool WantsBackgroundUpdates() const override { return true; }
 
   void Update(const SnapshotPtr &s) override {
+    last_ = s;
     EnsureDevices(*s);
     bool fresh = s->generation != lastGeneration_;
     lastGeneration_ = s->generation;
@@ -355,7 +372,9 @@ private:
                                 Row(tr("Buffers"), fs::humanBytes(s.memBuffers)),
                                 Row(tr("Swap used"), fs::humanBytes(s.swapTotal - s.swapFree)),
                                 Row(tr("Swap total"), fs::humanBytes(s.swapTotal)),
-                                Row(tr("Pressure (avg10)"), QString::number(s.memPressure, 'f', 2) + "%")}));
+                                Row(tr("Pressure (avg10)"), pressure::Display(s.memPressureReading,
+                                    QDateTime::currentDateTime(), s.intervalSec,
+                                    Settings::Get().updateSpeed() == "paused"))}));
         break;
       }
       case Kind::Energy: {
@@ -496,6 +515,7 @@ private:
   QVector<Device> devices_;
   QString keys_;
   quint64 lastGeneration_ = 0;
+  SnapshotPtr last_;
 };
 
 }  // namespace

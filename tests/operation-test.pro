@@ -1,0 +1,10 @@
+QT += dbus testlib
+QT -= gui
+CONFIG += c++20 console testcase
+CONFIG -= app_bundle
+TARGET = operation-test
+INCLUDEPATH += $$PWD/../src
+SOURCES += $$PWD/operation-test.cpp $$PWD/../src/core/OperationController.cpp
+HEADERS += $$PWD/../src/core/OperationController.h
+OBJECTS_DIR = obj
+MOC_DIR = moc

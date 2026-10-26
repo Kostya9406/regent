@@ -5,6 +5,7 @@
 #include "core/Cgroups.h"
 #include "core/Fs.h"
 #include "core/Services.h"
+#include "core/OperationController.h"
 #include "ui/Roles.h"
 #include "ui/Theme.h"
 
@@ -16,6 +17,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPointer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -67,6 +69,10 @@ public:
     l->setContentsMargins(0, 0, 0, 8);
     l->addWidget(tree_, 1);
     l->addWidget(note_);
+    // The tree otherwise only follows the next sample, which can be seconds
+    // away on Low sampling, or never while paused: reread right away.
+    connect(services::OperationController::Instance(), &services::OperationController::Finished, this,
+            [this](const services::OperationEvent &) { Refresh(); });
   }
 
   QString Id() const override { return "units"; }
@@ -82,7 +88,10 @@ public:
     h->addWidget(filter_);
   }
 
-  void Update(const SnapshotPtr &) override {
+  void Update(const SnapshotPtr &) override { Refresh(); }
+
+private:
+  void Refresh() {
     const QVector<cgroups::Node> nodes = sampler_.Collect();
     QSet<QString> seen;
     tree_->setSortingEnabled(false);
@@ -177,6 +186,12 @@ private:
     const bool critical = actions::CriticalUnit(unit) || it->data(cUnit, Qt::UserRole + 2).toBool();
     if ((unit.endsWith(".service") || unit.endsWith(".scope")) && !critical) {
       m.addAction(frozen ? tr("T&haw") : tr("F&reeze"), this, [this, unit, user, frozen] {
+        // Freeze and Thaw do not queue behind a start or stop of the same unit.
+        if (services::OperationController::Instance()->Active(user ? services::Bus::User : services::Bus::System, unit)) {
+          safe::information(this, frozen ? tr("Thaw") : tr("Freeze"),
+                            tr("An operation on %1 is still running. Try again when it has finished.").arg(unit));
+          return;
+        }
         if (!frozen && safe::question(this, tr("Freeze"),
                                              tr("Freeze %1? Its processes keep their memory but stop running until "
                                                 "you thaw it.").arg(unit)) != QMessageBox::Yes)
@@ -189,14 +204,13 @@ private:
       m.addAction(tr("S&top"), this, [this, unit, user] {
         if (safe::question(this, tr("Stop"), tr("Stop %1 and every process in it?").arg(unit)) != QMessageBox::Yes)
           return;
-        Watch(services::Control(user ? services::Bus::User : services::Bus::System, unit, "StopUnit"), tr("Stop"), unit);
+        Operate(user ? services::Bus::User : services::Bus::System, unit, "StopUnit", tr("Stop"));
       });
     }
     if (unit.endsWith(".service") && !critical) {
       m.addAction(tr("&Restart"), this, [this, unit, user] {
         if (safe::question(this, tr("Restart"), tr("Restart %1?").arg(unit)) != QMessageBox::Yes) return;
-        Watch(services::Control(user ? services::Bus::User : services::Bus::System, unit, "RestartUnit"), tr("Restart"),
-              unit);
+        Operate(user ? services::Bus::User : services::Bus::System, unit, "RestartUnit", tr("Restart"));
       });
     }
     if (critical && !unit.endsWith(".slice"))
@@ -212,6 +226,21 @@ private:
       w->deleteLater();
       if (w->isError()) safe::warning(this, verb, tr("%1 %2 failed: %3").arg(verb, unit, w->error().message()));
       else emit Status(tr("%1 %2 succeeded").arg(verb, unit));
+    });
+  }
+
+  void Operate(services::Bus bus, const QString &unit, const QString &action, const QString &verb) {
+    QPointer<UnitsPage> self(this);
+    services::OperationController::Instance()->Start(bus, unit, action, [self, verb, unit](const services::OperationEvent &event) {
+      if (!self) return;
+      if (event.stage == services::OperationEvent::Stage::Sending)
+        emit self->Status(self->tr("%1 %2: sending…").arg(verb, unit));
+      else if (event.stage == services::OperationEvent::Stage::Running)
+        emit self->Status(self->tr("%1 %2: running…").arg(verb, unit));
+      else if (event.success) emit self->Status(self->tr("%1 %2 completed").arg(verb, unit));
+      else emit self->Status(self->tr("%1 %2 failed: %3").arg(verb, unit, event.result));  // the window explains
+      // Refresh() also runs on OperationController::Finished, so the new state
+      // shows at once even with Low sampling or Paused.
     });
   }
 

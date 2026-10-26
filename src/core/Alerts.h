@@ -55,6 +55,7 @@ private:
   Thresholds t_;
   QHash<QString, double> heldFor_;
   QVector<Alert> active_;
+  QString pressureTitle_;  // the last fresh title, for the stale copy
   qint64 lastThrottle_ = -1;
   QStringList failed_;
   QSet<QString> baseline_;

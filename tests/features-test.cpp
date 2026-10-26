@@ -14,6 +14,8 @@
 #include "core/Hyprland.h"
 #include "core/Settings.h"
 #include "core/Startup.h"
+#include "core/Pressure.h"
+#include "core/Json.h"
 #include <QStandardPaths>
 #include "ui/CommandPalette.h"
 #include "ui/Safe.h"
@@ -24,7 +26,9 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QTemporaryDir>
+#include <QSignalSpy>
 #include <QTest>
+#include <QElapsedTimer>
 #include <QThread>
 
 #include <atomic>
@@ -51,6 +55,41 @@ void Write(const QString &path, const QByteArray &text) {
   QVERIFY(f.open(QIODevice::WriteOnly));
   f.write(text);
 }
+
+QByteArray Read(const QString &path) {
+  QFile f(path);
+  return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("<unreadable>");
+}
+
+QString UserLuaPath() {
+  const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/hypr";
+  QDir().mkpath(dir);
+  return dir + "/autostart.lua";
+}
+
+// The user's autostart.lua entries after writing `text` there.
+QVector<startup::Entry> MineFrom(const QByteArray &text) {
+  Write(UserLuaPath(), text);
+  QVector<startup::Entry> mine;
+  for (const auto &e : startup::List())
+    if (e.source == startup::Entry::Source::Hyprland && e.user) mine << e;
+  return mine;
+}
+
+// A fake luac first on PATH (or alone on it) for as long as it lives.
+struct FakeLuac {
+  QTemporaryDir dir;
+  QByteArray oldPath = qgetenv("PATH");
+  explicit FakeLuac(const QByteArray &body, bool alone = false) {
+    if (!body.isEmpty()) {
+      const QString path = dir.filePath("luac");
+      Write(path, "#!/bin/bash\n" + body);
+      QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
+    qputenv("PATH", alone ? dir.path().toLocal8Bit() : dir.path().toLocal8Bit() + ':' + oldPath);
+  }
+  ~FakeLuac() { qputenv("PATH", oldPath); }
+};
 
 }  // namespace
 
@@ -184,13 +223,35 @@ private slots:
     s.generation = 1;
     s.cpuTemp = 71;
     s.memPressure = 3.5;
+    s.memPressureReading = {PressureReading::State::Ok, 3.5, s.time, {}};
+    QVERIFY(r.Capture(s));
+    // A real zero is kept as zero.
+    s.generation = 2;
+    s.memPressure = 0;
+    s.memPressureReading = {PressureReading::State::Ok, 0, s.time, {}};
+    QVERIFY(r.Capture(s));
+    // No reading (or only an old one) is a gap, not zero: the field is left out.
+    s.generation = 3;
+    s.memPressure = 7;
+    s.memPressureReading = {PressureReading::State::Stale, 7, s.time.addSecs(-60), "read failed"};
+    QVERIFY(r.Capture(s));
+    s.generation = 4;
+    s.memPressure = 0;
+    s.memPressureReading = {};
     QVERIFY(r.Capture(s));
     QString error;
     QVERIFY2(r.Save(dir.filePath("a.json"), &error), qPrintable(error));
+    const QByteArray saved = Read(dir.filePath("a.json"));
+    QCOMPARE(saved.count("\"memPressure\""), 2);
     FlightRecorder back;
     QVERIFY2(back.Load(dir.filePath("a.json"), &error), qPrintable(error));
     QCOMPARE(back.Frames().front().tempC, 71.0);
-    QCOMPARE(back.Frames().front().memPressure, 3.5);
+    QCOMPARE(back.Frames()[0].memPressure, 3.5);
+    QCOMPARE(back.Frames()[1].memPressure, 0.0);
+    QCOMPARE(back.Frames()[2].memPressure, -1.0);
+    QCOMPARE(back.Frames()[3].memPressure, -1.0);
+    // A gap never counts as pressure.
+    for (const auto &a : FlightRecorder::Anomalies(back.Frames())) QVERIFY(a.kind != "pressure");
     // A version-1 file without the new keys still loads, with "not recorded";
     // so does one saved while Regent was still called TaskDeck.
     Write(dir.filePath("old.json"),
@@ -252,6 +313,386 @@ private slots:
     // Omarchy's own lines are never edited.
     for (const auto &e : td::startup::List())
       if (e.source == td::startup::Entry::Source::Hyprland && !e.user) { QVERIFY(!td::startup::SetEnabled(e, false, &error)); break; }
+  }
+
+  void luaMultilineAndCommentsAreReadOnly() {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/hypr";
+    QVERIFY(QDir().mkpath(dir));
+    const QByteArray input = "--[[\no.launch_on_start(\"hidden\")\n]]\n"
+                             "local example = 'hl.exec_cmd(\\\"hidden\\\")'\n"
+                             "o.launch_on_start(\"broken\"\n)\n"
+                             "hl.exec_cmd(o.launch('safe')) -- comment\n"
+                             "o.launch_on_start(\"one\"); o.launch_on_start(\"two\")\n";
+    Write(dir + "/autostart.lua", input);
+    QVector<startup::Entry> mine;
+    for (const auto &e : startup::List())
+      if (e.source == startup::Entry::Source::Hyprland && e.user) mine << e;
+    QCOMPARE(mine.size(), 3);
+    QVERIFY(!mine[0].editable);
+    QVERIFY(mine[1].editable);
+    QVERIFY(!mine[2].editable);
+    QString error;
+    QVERIFY(!startup::SetEnabled(mine[0], false, &error));
+    QFile file(dir + "/autostart.lua");
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), input);
+  }
+
+  void luaFingerprintValidationAndUndo() {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/hypr";
+    QVERIFY(QDir().mkpath(dir));
+    const QString path = dir + "/autostart.lua";
+    const QByteArray original = "-- unrelated\no.launch_on_start(\"safe\")\n";
+    Write(path, original);
+    auto entry = [&] {
+      for (const auto &e : startup::List())
+        if (e.source == startup::Entry::Source::Hyprland && e.user) return e;
+      return startup::Entry{};
+    }();
+    QString error;
+    Write(path, original + "-- changed\n");
+    QVERIFY(!startup::SetEnabled(entry, false, &error));
+    Write(path, original);
+    QVERIFY2(startup::SetEnabled(entry, false, &error), qPrintable(error));
+    QVERIFY(QFile::exists(startup::LuaUndoPath()));
+    Write(path, original + "-- other editor\n");
+    QVERIFY(!startup::UndoLuaEdit(&error));
+    Write(path, "-- unrelated\n-- [regent off] o.launch_on_start(\"safe\")\n");
+    QVERIFY2(startup::UndoLuaEdit(&error), qPrintable(error));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), original);
+  }
+
+  void luaCompilerFailureRefusesWrite() {
+    QTemporaryDir fake;
+    QVERIFY(fake.isValid());
+    const QString compiler = fake.filePath("luac");
+    Write(compiler, "#!/bin/sh\nexit 1\n");
+    QVERIFY(QFile::setPermissions(compiler, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    const QByteArray oldPath = qgetenv("PATH");
+    qputenv("PATH", fake.path().toLocal8Bit() + ':' + oldPath);
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/hypr";
+    QVERIFY(QDir().mkpath(dir));
+    const QString path = dir + "/autostart.lua";
+    const QByteArray original = "o.launch_on_start(\"safe\")\n";
+    Write(path, original);
+    startup::Entry entry;
+    for (const auto &e : startup::List())
+      if (e.source == startup::Entry::Source::Hyprland && e.user) { entry = e; break; }
+    QString error;
+    QVERIFY(!startup::SetEnabled(entry, false, &error));
+    qputenv("PATH", oldPath);
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), original);
+  }
+
+  // A trailing long comment would swallow the lines below once the call is commented out (or in).
+  void luaLongBracketOnTheLineIsReadOnly() {
+    for (const QByteArray &open : {QByteArray("--[["), QByteArray("--[==["), QByteArray("[[")}) {
+      const QByteArray close = open.contains("==") ? "--]==]" : "--]]";
+      const QByteArray input = "o.launch_on_start(\"a\") " + open + " old block\n"
+                               "o.launch_on_start(\"b\")\n" + close + "\n"
+                               "o.launch_on_start(\"c\") -- ]] a plain comment\n";
+      const auto mine = MineFrom(input);
+      QCOMPARE(mine.size(), 2);  // b is inside the long bracket: not code, not listed
+      QCOMPARE(mine[0].exec, QString("a"));
+      QVERIFY(!mine[0].editable);
+      if (open.startsWith("--")) QVERIFY2(mine[0].reason.contains("long comment"), qPrintable(mine[0].reason));
+      QCOMPARE(mine[1].exec, QString("c"));
+      QVERIFY(mine[1].editable);
+      QString error;
+      QVERIFY(!startup::SetEnabled(mine[0], false, &error));
+      QCOMPARE(Read(UserLuaPath()), input);
+    }
+    // The other way: re-enabling would open the long comment.
+    const QByteArray disabled = "-- [regent off] o.launch_on_start(\"a\") --[[ x\no.launch_on_start(\"b\")\n";
+    const auto mine = MineFrom(disabled);
+    QCOMPARE(mine.size(), 2);
+    QVERIFY(!mine[0].enabled);
+    QVERIFY(!mine[0].editable);
+    QVERIFY(mine[1].editable);
+    // And a line that closes a long bracket opened above is not code.
+    const auto closing = MineFrom("--[[\n]] o.launch_on_start(\"z\")\n");
+    QCOMPARE(closing.size(), 0);
+  }
+
+  void luaContinuedShortStringsAreNotCode() {
+    QCOMPARE(MineFrom("local s = \"x\\\no.launch_on_start(\"q\")\"\n").size(), 0);
+    QCOMPARE(MineFrom("local s = 'x\\z\n   o.launch_on_start(\"q\")'\n").size(), 0);
+    const auto after = MineFrom("local s = \"x\\\ny\"\no.launch_on_start(\"real\")\n");
+    QCOMPARE(after.size(), 1);
+    QVERIFY(after[0].editable);
+  }
+
+  void luaCrlfFilesStayCrlf() {
+    const QByteArray input = "-- top\r\no.launch_on_start(\"safe\")\r\n-- end\r\n";
+    const auto mine = MineFrom(input);
+    QCOMPARE(mine.size(), 1);
+    QVERIFY(mine[0].editable);
+    QString error;
+    QVERIFY2(startup::SetEnabled(mine[0], false, &error), qPrintable(error));
+    QCOMPARE(Read(UserLuaPath()), QByteArray("-- top\r\n-- [regent off] o.launch_on_start(\"safe\")\r\n-- end\r\n"));
+    const auto again = MineFrom(Read(UserLuaPath()));
+    QVERIFY(again[0].editable);
+    QVERIFY(startup::SetEnabled(again[0], true, &error));
+    QCOMPARE(Read(UserLuaPath()), input);
+    QVERIFY(startup::UndoLuaEdit(&error));  // back to the disabled form
+    QVERIFY(Read(UserLuaPath()).contains("[regent off]"));
+  }
+
+  void luaMissingOrSlowCompilerRefuses() {
+    const QByteArray input = "o.launch_on_start(\"safe\")\n";
+    {
+      FakeLuac none({}, true);  // nothing called luac on PATH
+      const auto mine = MineFrom(input);
+      QString error;
+      QVERIFY(!startup::SetEnabled(mine[0], false, &error));
+      QVERIFY2(error.contains("luac"), qPrintable(error));
+      QCOMPARE(Read(UserLuaPath()), input);
+    }
+    {
+      FakeLuac slow("exec sleep 10\n");
+      const auto mine = MineFrom(input);
+      QString error;
+      QElapsedTimer clock;
+      clock.start();
+      QVERIFY(!startup::SetEnabled(mine[0], false, &error));
+      QVERIFY(clock.elapsed() < 6000);
+      QVERIFY2(error.contains("3 seconds"), qPrintable(error));
+      QCOMPARE(Read(UserLuaPath()), input);
+      // The asynchronous editor keeps the same single deadline, and returns at once.
+      startup::LuaEditor editor;
+      QSignalSpy finished(&editor, &startup::LuaEditor::Finished);
+      clock.restart();
+      editor.SetEnabled(mine[0], false);
+      QVERIFY(clock.elapsed() < 1000);
+      QVERIFY(editor.Busy());
+      QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 6000);
+      QCOMPARE(finished[0][0].toBool(), false);
+      QVERIFY(finished[0][1].toString().contains("3 seconds"));
+      QCOMPARE(Read(UserLuaPath()), input);
+    }
+  }
+
+  void luaBackupFailureRefusesWrite() {
+    const QByteArray input = "o.launch_on_start(\"safe\")\n";
+    const auto mine = MineFrom(input);
+    QFile::remove(startup::LuaUndoPath());
+    const QString dir = QFileInfo(startup::LuaUndoPath()).absolutePath();
+    QVERIFY(QDir().mkpath(dir));
+    QVERIFY(QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    QString error;
+    const bool ok = startup::SetEnabled(mine[0], false, &error);
+    QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    if (::geteuid() == 0) QSKIP("root writes into a read-only directory");
+    QVERIFY(!ok);
+    QVERIFY2(error.contains("undo backup"), qPrintable(error));
+    QCOMPARE(Read(UserLuaPath()), input);
+  }
+
+  void luaUndoBackupIsPrivate() {
+    const auto mine = MineFrom("o.launch_on_start(\"safe\")\n");
+    QString error;
+    QVERIFY2(startup::SetEnabled(mine[0], false, &error), qPrintable(error));
+    QVERIFY(startup::HasLuaUndo());
+    const QFileDevice::Permissions mode = QFile::permissions(startup::LuaUndoPath());
+    QVERIFY(mode.testFlags(QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    QVERIFY(!(mode & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+                      QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther)));
+  }
+
+  // An editor saving while luac runs: neither the edit nor the undo may overwrite it.
+  void luaChangesDuringValidationAreKept() {
+    const QByteArray input = "o.launch_on_start(\"safe\")\n";
+    auto mine = MineFrom(input);
+    QString error;
+    QVERIFY2(startup::SetEnabled(mine[0], false, &error), qPrintable(error));
+    const QByteArray edited = Read(UserLuaPath());
+    {
+      FakeLuac racing("printf -- '-- saved by an editor\\n' >> '" + UserLuaPath().toUtf8() + "'\nsleep 0.2\nexit 0\n");
+      QVERIFY(!startup::UndoLuaEdit(&error));
+      QVERIFY2(error.contains("changed"), qPrintable(error));
+      QCOMPARE(Read(UserLuaPath()), edited + "-- saved by an editor\n");
+      QVERIFY(startup::HasLuaUndo());  // still there for when the file is back
+    }
+    {
+      mine = MineFrom(input);
+      FakeLuac racing("printf -- '-- saved by an editor\\n' >> '" + UserLuaPath().toUtf8() + "'\nexit 0\n");
+      startup::LuaEditor editor;
+      QSignalSpy finished(&editor, &startup::LuaEditor::Finished);
+      editor.SetEnabled(mine[0], false);
+      QTRY_COMPARE(finished.size(), 1);
+      QCOMPARE(finished[0][0].toBool(), false);
+      QCOMPARE(Read(UserLuaPath()), input + "-- saved by an editor\n");
+    }
+  }
+
+  void luaEditorEditsAndUndoes() {
+    const QByteArray input = "-- keep me\nhl.exec_cmd(o.launch(\"bar\")) -- note\n";
+    const auto mine = MineFrom(input);
+    QVERIFY(mine[0].editable);
+    startup::LuaEditor editor;
+    QSignalSpy finished(&editor, &startup::LuaEditor::Finished);
+    editor.SetEnabled(mine[0], false);
+    QTRY_COMPARE(finished.size(), 1);
+    QVERIFY2(finished[0][0].toBool(), qPrintable(finished[0][1].toString()));
+    QCOMPARE(Read(UserLuaPath()), QByteArray("-- keep me\n-- [regent off] hl.exec_cmd(o.launch(\"bar\")) -- note\n"));
+    editor.Undo();
+    QTRY_COMPARE(finished.size(), 2);
+    QVERIFY2(finished[1][0].toBool(), qPrintable(finished[1][1].toString()));
+    QCOMPARE(Read(UserLuaPath()), input);
+    QVERIFY(!startup::HasLuaUndo());
+    QString error;
+    QVERIFY(!startup::UndoLuaEdit(&error));  // one step only
+  }
+
+  void luaEditorDestroyedWhileCheckingWritesNothing() {
+    const QByteArray input = "o.launch_on_start(\"safe\")\n";
+    const auto mine = MineFrom(input);
+    FakeLuac slow("sleep 2\nexit 0\n");
+    bool finished = false;
+    {
+      startup::LuaEditor editor;
+      connect(&editor, &startup::LuaEditor::Finished, this, [&] { finished = true; });
+      editor.SetEnabled(mine[0], false);
+      QTest::qWait(200);
+    }
+    QTest::qWait(2500);
+    QVERIFY(!finished);
+    QCOMPARE(Read(UserLuaPath()), input);
+  }
+
+  void psiValidityAndJson() {
+    double value = -1;
+    QString error;
+    QVERIFY(pressure::ParseSomeAvg10("full avg10=97.00\nsome avg10=0.00 avg60=1\n", &value, &error));
+    QCOMPARE(value, 0.0);
+    QVERIFY(!pressure::ParseSomeAvg10("full avg10=1\n", &value, &error));
+    QVERIFY(!pressure::ParseSomeAvg10("some avg10=nan\n", &value, &error));
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    PressureReading reading;
+    const QDateTime now = QDateTime::currentDateTime();
+    pressure::Update(dir.filePath("psi"), now, &reading);
+    QCOMPARE(reading.state, PressureReading::State::Unavailable);
+    Write(dir.filePath("psi"), "some avg10=12.50 avg60=5\n");
+    pressure::Update(dir.filePath("psi"), now, &reading);
+    QCOMPARE(reading.state, PressureReading::State::Ok);
+    QCOMPARE(reading.value, 12.5);
+    Write(dir.filePath("psi"), "broken\n");
+    pressure::Update(dir.filePath("psi"), now, &reading);
+    QCOMPARE(reading.state, PressureReading::State::Stale);
+    QCOMPARE(reading.value, 12.5);
+    Snapshot s = Base();
+    s.memPressure = reading.value;
+    s.memPressureReading = reading;
+    const QJsonObject json = ToJson(s);
+    QCOMPARE(json.value("memory").toObject().value("pressure").toDouble(), 12.5);
+    QCOMPARE(json.value("memory").toObject().value("pressureReading").toObject().value("state").toString(), QString("stale"));
+    QCOMPARE(cli::SelectFields(json, {"memory.pressureReading.state"}).value("memory.pressureReading.state").toString(), QString("stale"));
+  }
+
+  void psiAlertsUseOnlyFreshReadings() {
+    alerts::Monitor m;
+    Snapshot s = Base(1);
+    auto feed = [&](PressureReading::State state, double value, int seconds) {
+      QVector<alerts::Alert> fired;
+      for (int i = 0; i < seconds; ++i) {
+        s.time = s.time.addSecs(1);
+        s.memPressure = value;
+        s.memPressureReading.value = value;
+        s.memPressureReading.state = state;
+        if (state == PressureReading::State::Ok) s.memPressureReading.lastSuccess = s.time;
+        fired += m.Feed(s);
+      }
+      return fired;
+    };
+    auto active = [&] {
+      for (const auto &a : m.Active())
+        if (a.id == "pressure") return a.title;
+      return QString();
+    };
+    // Unavailable is not calm and not pressure; a cached high value never fires.
+    QVERIFY(feed(PressureReading::State::Unavailable, 0, 20).isEmpty());
+    s.memPressureReading.lastSuccess = s.time;
+    QVERIFY(feed(PressureReading::State::Stale, 90, 20).isEmpty());
+    QVERIFY(active().isEmpty());
+    // Interrupted accumulation starts over: 6 s fresh, 1 s stale, 6 s fresh is not 10 s.
+    QVERIFY(feed(PressureReading::State::Ok, 50, 6).isEmpty());
+    QVERIFY(feed(PressureReading::State::Stale, 50, 1).isEmpty());
+    QVERIFY(feed(PressureReading::State::Ok, 50, 6).isEmpty());
+    QCOMPARE(feed(PressureReading::State::Ok, 50, 5).size(), 1);
+    QCOMPARE(active(), QString("Memory pressure 50%"));
+    // Stale: kept, marked, and the title does not grow sample after sample.
+    QVERIFY(feed(PressureReading::State::Stale, 50, 5).isEmpty());
+    QCOMPARE(active(), QString("Memory pressure 50% (stale)"));
+    // Fresh again and still high: the same alert, not a second notification.
+    QVERIFY(feed(PressureReading::State::Ok, 30, 1).isEmpty());
+    QCOMPARE(active(), QString("Memory pressure 30%"));
+    QVERIFY(feed(PressureReading::State::Ok, 30, 15).isEmpty());
+    // Fresh and low: cleared at once.
+    QVERIFY(feed(PressureReading::State::Ok, 2, 1).isEmpty());
+    QVERIFY(active().isEmpty());
+    // Stale, then fresh and low: cleared too.
+    QCOMPARE(feed(PressureReading::State::Ok, 50, 10).size(), 1);
+    feed(PressureReading::State::Stale, 50, 3);
+    QVERIFY(!active().isEmpty());
+    feed(PressureReading::State::Ok, 1, 1);
+    QVERIFY(active().isEmpty());
+    // An Ok reading that is too old is stale as well.
+    PressureReading old{PressureReading::State::Ok, 40, s.time.addSecs(-30), {}};
+    QVERIFY(!old.Fresh(s.time, 1));
+    QVERIFY(old.Fresh(s.time, 20));  // 3 x a 20 s interval
+  }
+
+  void psiJsonBeforeFirstSuccessAndCpu() {
+    Snapshot s = Base();
+    QJsonObject json = ToJson(s);
+    const QJsonObject mem = json.value("memory").toObject().value("pressureReading").toObject();
+    QVERIFY(mem.value("value").isNull());
+    QVERIFY(mem.value("lastSuccess").isNull());
+    QCOMPARE(mem.value("state").toString(), QString("unavailable"));
+    QCOMPARE(json.value("memory").toObject().value("pressure").toDouble(), 0.0);  // legacy: numeric zero
+    s.cpuPressureReading = {PressureReading::State::Ok, 0, s.time, {}};  // a real zero
+    s.cpuPressure = 0;
+    json = ToJson(s);
+    const QJsonObject cpu = json.value("cpu").toObject().value("pressureReading").toObject();
+    QCOMPARE(cpu.value("state").toString(), QString("ok"));
+    QVERIFY(cpu.value("value").isDouble());
+    QCOMPARE(cpu.value("value").toDouble(), 0.0);
+    QVERIFY(cpu.value("lastSuccess").isString());
+    const QJsonObject picked = cli::SelectFields(json, {"cpu.pressureReading.value", "memory.pressureReading"});
+    QVERIFY(picked.contains("cpu.pressureReading.value"));
+    QVERIFY(picked.value("memory.pressureReading").isObject());
+    // The text the pages show.
+    const QDateTime now = s.time;
+    QCOMPARE(pressure::Display({}, now, 1, false), QString("unavailable"));
+    QCOMPARE(pressure::Display(s.cpuPressureReading, now, 1, true), QString("paused"));
+    QCOMPARE(pressure::Display(s.cpuPressureReading, now, 1, false), QString("0.0%"));
+    QVERIFY(pressure::Display(s.cpuPressureReading, now.addSecs(10), 1, false).contains("stale"));
+    // Only the "some" line counts, wherever it is; "full" alone is missing.
+    double value = -1;
+    QVERIFY(pressure::ParseSomeAvg10("full avg10=9.00 avg60=0\nsome avg10=1.25 avg60=0 avg300=0 total=1\n", &value, nullptr));
+    QCOMPARE(value, 1.25);
+    QVERIFY(!pressure::ParseSomeAvg10("some avg60=1.00\n", &value, nullptr));
+    QVERIFY(!pressure::ParseSomeAvg10("some avg10=101\n", &value, nullptr));
+    QVERIFY(!pressure::ParseSomeAvg10("some avg10=-1\n", &value, nullptr));
+    QVERIFY(!pressure::ParseSomeAvg10("some avg10=inf\n", &value, nullptr));
+    QVERIFY(!pressure::ParseSomeAvg10("", &value, nullptr));
+    // Recovery: stale back to ok.
+    QTemporaryDir dir;
+    PressureReading reading;
+    Write(dir.filePath("psi"), "some avg10=4.00\n");
+    pressure::Update(dir.filePath("psi"), now, &reading);
+    pressure::Update(dir.filePath("missing"), now.addSecs(1), &reading);
+    QCOMPARE(reading.state, PressureReading::State::Stale);
+    QVERIFY(!reading.error.isEmpty());
+    pressure::Update(dir.filePath("psi"), now.addSecs(2), &reading);
+    QCOMPARE(reading.state, PressureReading::State::Ok);
+    QVERIFY(reading.error.isEmpty());
+    QCOMPARE(reading.lastSuccess, now.addSecs(2));
   }
 
   void cliFields() {
@@ -322,7 +763,7 @@ private slots:
     using benchmarks::ThrottleSample;
     QVector<ThrottleSample> steady, falling;
     for (int t = 1; t <= 60; ++t) {
-      steady << ThrottleSample{double(t), 1000 + (t % 3), 3000, 70, 5};
+      steady << ThrottleSample{double(t), double(1000 + (t % 3)), 3000, 70, 5};
       // Full speed for 20 s, then 30% slower and hot, with the counters moving.
       falling << ThrottleSample{double(t), t <= 20 ? 1000.0 : 700.0, t <= 20 ? 4000.0 : 2800.0, t <= 20 ? 80.0 : 99.0,
                                 t <= 20 ? 0 : t - 20};
@@ -419,8 +860,12 @@ private slots:
 };
 
 int main(int argc, char **argv) {
-  QTemporaryDir config;
+  // Settings, autostart files and the Lua undo backup all go to throwaway directories.
+  QTemporaryDir config, state, data, cache;
   qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
+  qputenv("XDG_STATE_HOME", state.path().toUtf8());
+  qputenv("XDG_DATA_HOME", data.path().toUtf8());
+  qputenv("XDG_CACHE_HOME", cache.path().toUtf8());
   QApplication app(argc, argv);
   FeaturesTest t;
   return QTest::qExec(&t, argc, argv);

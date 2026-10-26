@@ -85,7 +85,8 @@ bool FlightRecorder::Capture(const Snapshot &s) {
   f.memoryUsed = s.memUsed();
   f.memoryTotal = s.memTotal;
   f.tempC = s.cpuTemp >= 0 && s.cpuTemp < 200 ? s.cpuTemp : -1;
-  f.memPressure = std::clamp(s.memPressure, 0.0, 100.0);
+  f.memPressure = s.memPressureReading.Fresh(s.time, s.intervalSec)
+                      ? std::clamp(s.memPressure, 0.0, 100.0) : -1;
   double disk = 0, net = 0;
   for (const DiskInfo &d : s.disks) disk += d.readBps + d.writeBps;
   for (const NetInfo &n : s.nets)

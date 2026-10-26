@@ -1,10 +1,12 @@
 #include "ui/MainWindow.h"
 #include "ui/PageRecorder.h"
 #include "ui/Page.h"
+#include "ui/pages/Pages.h"
 #include "ui/ResponsiveTables.h"
 #include "ui/TableAtlas.h"
 #include "ui/BenchmarkDashboard.h"
 #include "core/Benchmarks.h"
+#include "core/OperationController.h"
 #include "ui/Theme.h"
 #include <QContextMenuEvent>
 #include <QKeyEvent>
@@ -50,6 +52,58 @@ protected:
 class WindowTest : public QObject {
   Q_OBJECT
 private slots:
+  // When snapshots stop coming, PSI turns stale by itself, without new graph points; paused shows at once.
+  void pressureTurnsStaleWithoutSnapshots() {
+    for (auto create : {td::ui::CreateSummaryPage, td::ui::CreatePerformancePage}) {
+      std::unique_ptr<td::ui::Page> page(create(nullptr));
+      page->resize(1000, 700);
+      page->show();
+      auto s = std::make_shared<td::Snapshot>();
+      s->generation = 1;
+      s->intervalSec = 1;
+      s->time = QDateTime::currentDateTime();
+      s->memTotal = 16ull << 30;
+      s->memAvailable = 8ull << 30;
+      s->memPressure = s->cpuPressure = 12;
+      s->memPressureReading = s->cpuPressureReading = {td::PressureReading::State::Ok, 12, s->time, {}};
+      page->Update(s);
+      if (auto *list = page->findChild<QListWidget *>()) {  // Performance: the Memory details
+        list->setCurrentRow(1);
+        page->Update(s);
+      }
+      auto text = [&] {
+        QStringList all;
+        for (auto *l : page->findChildren<QLabel *>()) all << l->text();
+        return all.join('\n');
+      };
+      QVERIFY2(text().contains("12.0%"), qPrintable(text()));
+      QVERIFY(!text().contains("stale"));
+      QTRY_VERIFY_WITH_TIMEOUT(text().contains("stale since"), 9000);  // max(5 s, 3 intervals)
+      td::Settings::Get().set("updateSpeed", "paused");
+      QVERIFY(text().contains("paused"));
+      td::Settings::Get().set("updateSpeed", "normal");
+    }
+  }
+
+  // Units must not wait for the next sample to show a finished operation's
+  // effect: a signal with no snapshot at all already fills the tree.
+  void unitsPageRefreshesOnFinishedOperationWithoutASample() {
+    std::unique_ptr<td::ui::Page> page(td::ui::CreateUnitsPage(nullptr));
+    page->resize(1000, 700);
+    page->show();
+    auto *tree = page->findChild<QTreeWidget *>();
+    QVERIFY(tree);
+    QCOMPARE(tree->topLevelItemCount(), 0);  // Update() was never called
+    td::services::OperationEvent event;
+    event.stage = td::services::OperationEvent::Stage::Finished;
+    event.id = 1;
+    event.unit = "unrelated.service";
+    event.result = "done";
+    event.success = true;
+    emit td::services::OperationController::Instance()->Finished(event);
+    QTRY_VERIFY(tree->topLevelItemCount() > 0);  // reread at once, from the signal alone
+  }
+
   void navigationAndPopout() {
     td::ui::MainWindow window;
     window.show();
@@ -361,8 +415,11 @@ private slots:
 };
 
 int main(int argc, char **argv) {
-  QTemporaryDir config;
+  QTemporaryDir config, state, data, cache;
   qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
+  qputenv("XDG_STATE_HOME", state.path().toUtf8());
+  qputenv("XDG_DATA_HOME", data.path().toUtf8());
+  qputenv("XDG_CACHE_HOME", cache.path().toUtf8());
   QApplication app(argc, argv);
   app.setQuitOnLastWindowClosed(false);
   app.setStyle("Fusion");

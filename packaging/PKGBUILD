@@ -13,7 +13,7 @@ optdepends=('ffmpeg: record a page as video'
             'hyprland: window columns, focus, move and close'
             'nvidia-utils: GPU load on NVIDIA cards (nvidia-smi)')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('865a88eb51fa3c65ba6df0cf7bd428f5508d1e7821af6a8b760d67f222c12116')
 
 build() {
   cd "$pkgname-$pkgver"

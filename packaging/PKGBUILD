@@ -1,22 +1,25 @@
 # Maintainer: Kostya9406 <https://github.com/Kostya9406>
-pkgname=regent
+pkgname=regent-system-monitor
+_srcname=regent
 pkgver=0.7.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Keyboard-first task manager and system monitor for Omarchy and Hyprland"
 arch=('x86_64')
 url="https://github.com/Kostya9406/regent"
 license=('MIT')
 depends=('qt6-base' 'gcc-libs' 'glibc' 'lua')
+# Prompt before removing the old monitor or the unrelated AUR signer.
+conflicts=('regent')
 optdepends=('ffmpeg: record a page as video'
             'power-profiles-daemon: switch power profiles'
             'hwdata: PCI and USB device names'
             'hyprland: window columns, focus, move and close'
             'nvidia-utils: GPU load on NVIDIA cards (nvidia-smi)')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+source=("$_srcname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('865a88eb51fa3c65ba6df0cf7bd428f5508d1e7821af6a8b760d67f222c12116')
 
 build() {
-  cd "$pkgname-$pkgver"
+  cd "$_srcname-$pkgver"
   mkdir -p build && cd build
   qmake6 PREFIX=/usr \
     QMAKE_CFLAGS_RELEASE="$CFLAGS" QMAKE_CXXFLAGS_RELEASE="$CXXFLAGS" QMAKE_LFLAGS_RELEASE="$LDFLAGS" \
@@ -25,7 +28,7 @@ build() {
 }
 
 package() {
-  cd "$pkgname-$pkgver/build"
+  cd "$_srcname-$pkgver/build"
   make INSTALL_ROOT="$pkgdir" install
   install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

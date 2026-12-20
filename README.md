@@ -32,6 +32,8 @@ On Arch and Omarchy (x86_64), the package is now `regent-system-monitor`. The co
 
 **Upgrading from the old package?** Run `pacman -Qi regent` first. If the URL points to `github.com/Kostya9406/regent`, accept pacman's prompt to remove the old package when installing the new one. If it lists a Nostr signer, proceed only if you want to remove that application. The two packages conflict.
 
+[Download the 0.7.0-2 package and verify its SHA256](https://github.com/Kostya9406/regent/releases/tag/v0.7.0-2), or build it from source below.
+
 With `git` and `base-devel` installed, run these commands as a regular user. The pinned PKGBUILD checks the SHA256 of the Regent 0.7.0 source archive before building.
 
 ```bash

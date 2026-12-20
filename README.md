@@ -28,18 +28,18 @@ Dangerous actions are fenced: the compositor, the shell, polkit, portals, the se
 
 ## Install
 
-On Arch and Omarchy, the 0.7.0 package from the [release page](https://github.com/Kostya9406/regent/releases/tag/v0.7.0), checked against its SHA256 before it is installed:
+On Arch and Omarchy (x86_64), the package is now `regent-system-monitor`. The command is still `regent`. Avoid the old `regent-0.7.0-1` binary from the v0.7.0 release. AUR helpers can replace it with an unrelated Nostr signer named `regent`.
+
+**Upgrading from the old package?** Run `pacman -Qi regent` first. If the URL points to `github.com/Kostya9406/regent`, accept pacman's prompt to remove the old package when installing the new one. If it lists a Nostr signer, proceed only if you want to remove that application. The two packages conflict.
+
+With `git` and `base-devel` installed, run these commands as a regular user. The pinned PKGBUILD checks the SHA256 of the Regent 0.7.0 source archive before building.
 
 ```bash
-curl -LO https://github.com/Kostya9406/regent/releases/download/v0.7.0/regent-0.7.0-1-x86_64.pkg.tar.zst
-echo "9efed83bb7f6a638926044cfd2e209c3c1645cef62c6e11360a2aefa7e71efa9  regent-0.7.0-1-x86_64.pkg.tar.zst" | sha256sum -c && sudo pacman -U ./regent-0.7.0-1-x86_64.pkg.tar.zst
-```
-
-Or build the same package from the PKGBUILD of a fixed commit (it pins the source archive's SHA256 too):
-
-```bash
-git clone https://github.com/Kostya9406/regent && cd regent
-git checkout 83f0a12e619e2d3450dbf4b082f041ae0c371769 && cd packaging && makepkg -si
+git clone https://github.com/Kostya9406/regent.git &&
+  cd regent &&
+  git checkout --detach c85dd02e28d25a9e29afde58b516675d7523da5d &&
+  cd packaging &&
+  makepkg -si
 ```
 
 Or build it by hand. It needs `qt6-base`, `lua` (including `luac`), and a C++20 compiler (no CMake):

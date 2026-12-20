@@ -36,18 +36,18 @@
 
 ## Установка
 
-На Arch и Omarchy — пакетом 0.7.0 со [страницы релиза](https://github.com/Kostya9406/regent/releases/tag/v0.7.0), сверив его SHA256 перед установкой:
+На Arch и Omarchy (x86_64) пакет теперь называется `regent-system-monitor`. Команда запуска осталась прежней — `regent`. Не устанавливайте старый пакет `regent-0.7.0-1` из релиза v0.7.0. Помощники AUR могут заменить его одноимённой программой для подписи сообщений Nostr.
+
+**Переход со старого пакета.** Сначала выполните `pacman -Qi regent`. Если в поле URL указан `github.com/Kostya9406/regent`, при установке нового пакета подтвердите удаление старого. Если указан клиент подписи Nostr, продолжайте только в том случае, если хотите его удалить. Пакеты конфликтуют.
+
+Установите `git` и `base-devel`, затем выполните команды от обычного пользователя. PKGBUILD проверит SHA256 архива исходников Regent 0.7.0 перед сборкой.
 
 ```bash
-curl -LO https://github.com/Kostya9406/regent/releases/download/v0.7.0/regent-0.7.0-1-x86_64.pkg.tar.zst
-echo "9efed83bb7f6a638926044cfd2e209c3c1645cef62c6e11360a2aefa7e71efa9  regent-0.7.0-1-x86_64.pkg.tar.zst" | sha256sum -c && sudo pacman -U ./regent-0.7.0-1-x86_64.pkg.tar.zst
-```
-
-Или собрать тот же пакет из PKGBUILD зафиксированного коммита (в нём закреплён и SHA256 архива исходников):
-
-```bash
-git clone https://github.com/Kostya9406/regent && cd regent
-git checkout 83f0a12e619e2d3450dbf4b082f041ae0c371769 && cd packaging && makepkg -si
+git clone https://github.com/Kostya9406/regent.git &&
+  cd regent &&
+  git checkout --detach c85dd02e28d25a9e29afde58b516675d7523da5d &&
+  cd packaging &&
+  makepkg -si
 ```
 
 Или собрать вручную. Нужны `qt6-base`, `lua` (включая `luac`) и компилятор C++20 (cmake не требуется):
